@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use google_cloud_gax::error::Error as GaxError;
 use google_cloud_storage::client::Storage;
+use google_cloud_storage::model_ext::ReadRange;
 use metrics::{counter, histogram};
 use rust_common::log::*;
 use tokio::time::timeout;
@@ -120,6 +121,34 @@ impl GcsStorage {
             None => StorageError::Network(format!("GCS transport error: {}", msg)),
         }
     }
+
+    /// After a 412 on a create-only write: the object counts as stored only when
+    /// it is there. A failed "only if absent" precondition means it is, but an
+    /// org policy also answers 412 and writes nothing, and the client does not
+    /// expose the reason. Reading the first byte tells the two apart. When the
+    /// object is absent the 412 stands, as a non-retryable error.
+    async fn confirm_exists(
+        &self,
+        object_path: &str,
+        precondition: GaxError,
+    ) -> Result<(), GaxError> {
+        let read = self
+            .storage
+            .read_object(self.parent.clone(), object_path)
+            .set_read_range(ReadRange::head(1))
+            .send()
+            .await;
+        match read {
+            Ok(mut reader) => {
+                // Drain the one byte to release the connection.
+                while matches!(reader.next().await, Some(Ok(_))) {}
+                debug!("GCS object already exists, counted as stored: key={}", object_path);
+                Ok(())
+            }
+            Err(e) if e.http_status_code() == Some(404) => Err(precondition),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Generate the object key path for a given key
@@ -199,7 +228,17 @@ impl StorageProvider for GcsStorage {
         // send_unbuffered: small in-memory payload, no resumable buffer needed.
         // send_buffered would add a resumable-upload buffer that's overkill here
         // and changes multipart behavior against fake-gcs-server.
-        let result = timeout(self.upload_timeout, req.send_unbuffered()).await;
+        // One deadline covers the write and, after a 412, the read that confirms it.
+        let write = async {
+            match req.send_unbuffered().await {
+                Ok(_) => Ok(()),
+                Err(e) if e.http_status_code() == Some(412) => {
+                    self.confirm_exists(&object_path, e).await
+                }
+                Err(e) => Err(e),
+            }
+        };
+        let result = timeout(self.upload_timeout, write).await;
 
         // Record metrics
         let duration_ms = start.elapsed().as_millis() as f64;
@@ -218,24 +257,11 @@ impl StorageProvider for GcsStorage {
         .record(size as f64);
 
         match result {
-            Ok(Ok(_)) => {
+            Ok(Ok(())) => {
                 debug!(
                     "Successfully uploaded to GCS: key={}, size={} bytes, duration={}ms",
                     object_path, size, duration_ms
                 );
-                counter!(
-                    "storage_operations_total",
-                    "backend" => "gcs",
-                    "operation" => "upload",
-                    "bucket" => self.bucket.clone(),
-                    "status" => "success"
-                )
-                .increment(1);
-                Ok(())
-            }
-            // 412: the "only if absent" precondition failed, so the object exists.
-            Ok(Err(e)) if e.http_status_code() == Some(412) => {
-                debug!("GCS object already exists, counted as stored: key={}", object_path);
                 counter!(
                     "storage_operations_total",
                     "backend" => "gcs",
@@ -560,6 +586,33 @@ mod tests {
             data.extend_from_slice(&chunk);
         }
         assert_eq!(data, b"first");
+    }
+
+    /// GCS also answers 412 when an org policy refuses a write, and then
+    /// nothing is stored. That 412 must stay an error. A stub GCS answers 412
+    /// to every write and 404 to every read.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires running mock-gce-metadata; see comment above"]
+    async fn e2e_a_412_for_an_absent_object_is_an_error() {
+        use axum::http::{Method, StatusCode};
+        ensure_mock_mds();
+        let stub = axum::Router::new().fallback(|method: Method| async move {
+            let status = if method == Method::POST {
+                StatusCode::PRECONDITION_FAILED
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            let body =
+                serde_json::json!({ "error": { "code": status.as_u16(), "message": "stub" } });
+            (status, axum::Json(body))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let storage = GcsStorage::new(&e2e_config(&endpoint)).await.expect("GcsStorage::new");
+        let err = storage.upload(&"ab".repeat(32), b"x", None, None, None).await.unwrap_err();
+        assert!(matches!(err, StorageError::Rejected(_)), "got {err:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
