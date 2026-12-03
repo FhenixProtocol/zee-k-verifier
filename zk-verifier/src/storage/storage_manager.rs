@@ -158,7 +158,7 @@ impl StorageManager {
     }
 
     /// Store a single CT with retry logic
-    /// Uses upsert semantics (direct upload with overwrite) to avoid race conditions
+    /// Creates the object only if absent, so a resend or a retry is safe
     /// Stores metadata both embedded in file (bincode) and as storage metadata
     pub async fn store_ct_with_retry(
         &self,
@@ -178,10 +178,7 @@ impl StorageManager {
 
         self.retry_operation(
             || async {
-                debug!(
-                    "Uploading CT {} to storage with embedded + storage metadata (upsert)",
-                    ct_hash
-                );
+                debug!("Uploading CT {} to storage with embedded + storage metadata", ct_hash);
                 self.storage
                     .upload(
                         ct_hash,
@@ -199,7 +196,7 @@ impl StorageManager {
     }
 
     /// Store proof with embedded metadata as single file (with retry)
-    /// Uses upsert semantics (direct upload with overwrite) to avoid race conditions
+    /// Creates the object only if absent, so a resend or a retry is safe
     /// Stores metadata embedded in file (bincode) and minimal storage metadata
     async fn store_proof_with_retry(
         &self,
@@ -221,7 +218,7 @@ impl StorageManager {
 
         self.retry_operation(
             || async {
-                debug!("Uploading proof {} to storage with embedded metadata (upsert)", proof_id);
+                debug!("Uploading proof {} to storage with embedded metadata", proof_id);
                 self.storage
                     .upload(
                         proof_id,
@@ -511,7 +508,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_store_proof_and_cts_upsert_semantics() {
+    async fn test_store_proof_and_cts_uploads_every_object() {
         let storage = Arc::new(MockStorage::new());
 
         let proof_storage = StorageManager::new(storage.clone(), None);
@@ -535,7 +532,7 @@ mod tests {
 
         assert!(result.is_ok());
 
-        // With upsert semantics, both CTs should always be uploaded
+        // Every CT and the proof are uploaded; GCS skips the ones that exist
         // 2 CTs + 1 proof = 3 uploads total
         let uploads = storage.get_uploaded().await;
         assert_eq!(uploads.len(), 3);

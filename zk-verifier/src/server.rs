@@ -430,11 +430,12 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             "overflow must shed with 503"
         );
-        assert_eq!(
-            response.headers().get("Retry-After").and_then(|v| v.to_str().ok()),
-            Some("1"),
-            "shed response must carry Retry-After"
-        );
+        // A shed must look like any other temporary failure, so it
+        // carries no Retry-After and no cause.
+        assert!(response.headers().get("Retry-After").is_none(), "shed must not carry Retry-After");
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["data"]["message"], "temporary failure, try again");
     }
 
     /// Concurrency gate: with VERIFY_CONCURRENCY = 1, only one verify may run at

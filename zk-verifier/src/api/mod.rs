@@ -201,8 +201,23 @@ pub struct SignerAddressResponse {
     pub address: String,
 }
 
+/// The one body every temporary failure answers with, next to a 503. Shedding,
+/// a storage outage and a StoreCts outage look the same to the caller on
+/// purpose: a cause or a `Retry-After` would tell a flooder that the service as
+/// a whole is degraded. The cause goes to the logs and metrics only.
+const TEMPORARY_FAILURE: &str = "temporary failure, try again";
+
+/// Body for a fault in the service's own setup (IAM, bucket, config). The
+/// request was valid, so this is a 500 and not a 4xx, and a retry cannot help.
+const INTERNAL_ERROR: &str = "internal error";
+
+/// Per-attempt timeout for a StoreCts call. Without it one hung attempt holds
+/// the request until the load balancer gives up after 300 s. It sits well above
+/// a normal StoreCts call, so a slow call that succeeds today still succeeds.
+const STORE_CTS_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Default admission cap (max total in-flight `/verify` requests) when
-/// `MAX_INFLIGHT` is unset. Overflow above this sheds with 503 + `Retry-After`.
+/// `MAX_INFLIGHT` is unset. Overflow above this sheds with the generic 503.
 const DEFAULT_MAX_INFLIGHT: usize = 256;
 
 /// Threads in a single tfhe-zk-pok proof-verification pool
@@ -317,7 +332,13 @@ async fn store_cts_internally(
 ) -> Result<(), String> {
     let endpoint = endpoint.to_string() + "/StoreCts"; // todo shouldn't be hardcoded
     let request = StoreCtsRequest { cts: updates, chain_id, signature: "toml".to_string() }; // todo replace mock signature
-    match client.post(endpoint.clone()).json(&request).send().await {
+    match client
+        .post(endpoint.clone())
+        .timeout(STORE_CTS_ATTEMPT_TIMEOUT)
+        .json(&request)
+        .send()
+        .await
+    {
         Ok(response) if response.status().is_success() => Ok(()),
         Ok(response) => {
             Err(format!("Service returned error at endpoint {}: {}", endpoint, response.status()))
@@ -430,7 +451,7 @@ impl Drop for InFlightGuard {
 
 /// Acquire the admission permit, which bounds *total* in-flight requests rather
 /// than just the CPU stage. `try_acquire_owned` never waits: at the cap we shed
-/// immediately with 503 + Retry-After instead of queueing unboundedly. The
+/// immediately with the generic 503 instead of queueing unboundedly. The
 /// returned permit must be held for the whole request, including the post-verify
 /// storage I/O.
 /// Publish the error-only counters at zero so their series exist from boot.
@@ -503,7 +524,7 @@ where
         Ok(Err(e)) => Err((StatusCode::BAD_REQUEST, e)),
         Err(e) => {
             error!("verify task panicked: {e}");
-            Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string()))
+            Err((StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR.to_string()))
         }
     }
 }
@@ -532,7 +553,9 @@ fn log_verified(cts: &[VerifiedCt], account_addr: &str, security_zone: u8, chain
 /// must succeed. Shared by the legacy and batch endpoints.
 ///
 /// On failure returns an `(status, client_message)` tuple; detailed errors are
-/// logged here and the client message is intentionally generic.
+/// logged here and the client message is intentionally generic. A temporary
+/// failure is a 503 and a fault in the service's own setup is a 500, never a
+/// 4xx: the request itself was valid.
 async fn persist_cts(
     state: &Arc<AppState>,
     packed_list_bytes: &[u8],
@@ -588,15 +611,11 @@ async fn persist_cts(
                 )
                 .await
                 .map_err(|e| {
-                    use crate::storage::errors::StorageError;
-
-                    let status = match e {
-                        StorageError::Timeout { .. } => StatusCode::GATEWAY_TIMEOUT,
-                        StorageError::Network(_) => StatusCode::BAD_GATEWAY,
-                        StorageError::PermissionDenied(_) => StatusCode::FORBIDDEN,
-                        StorageError::NotFound { .. } => StatusCode::NOT_FOUND,
-                        StorageError::Serialization { .. } => StatusCode::BAD_REQUEST,
-                        _ => StatusCode::INTERNAL_SERVER_ERROR,
+                    // The retryable kinds are exactly the transient ones.
+                    let status = if e.is_retryable() {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
                     };
                     (status, format!("Saving to external storage failed: {}", e))
                 })
@@ -617,7 +636,7 @@ async fn persist_cts(
             1000, // todo make configurable
         )
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("store_cts failed: {}", e)))
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("store_cts failed: {}", e)))
     };
 
     #[cfg(not(feature = "store-cts"))]
@@ -643,7 +662,12 @@ async fn persist_cts(
 
     // Return the first error encountered (with generic message to client)
     if let Some((status, _)) = external_err.or(store_cts_err) {
-        return Err((*status, "Could not persist data".to_string()));
+        let message = if *status == StatusCode::SERVICE_UNAVAILABLE {
+            TEMPORARY_FAILURE
+        } else {
+            INTERNAL_ERROR
+        };
+        return Err((*status, message.to_string()));
     }
 
     Ok(())
@@ -665,10 +689,7 @@ async fn verify_and_sign_batch(
         None => {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                [("Retry-After", "1")],
-                Json(BatchVerifyResponse::Error {
-                    message: "Server busy, retry shortly".to_string(),
-                }),
+                Json(BatchVerifyResponse::Error { message: TEMPORARY_FAILURE.to_string() }),
             )
                 .into_response()
         }

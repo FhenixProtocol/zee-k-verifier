@@ -174,7 +174,14 @@ impl StorageProvider for GcsStorage {
         debug!("Uploading to GCS: key={}, size={} bytes", object_path, size);
 
         let payload = bytes::Bytes::from(data.to_vec());
-        let mut req = self.storage.write_object(self.parent.clone(), object_path.clone(), payload);
+        // Create only if absent. The bucket role is append-only, so an overwrite
+        // is a 403; a resend after a partial write, or a retry after a write that
+        // landed but timed out, must not fail. Object names come from the
+        // content, so an existing object already holds the same ciphertext or proof.
+        let mut req = self
+            .storage
+            .write_object(self.parent.clone(), object_path.clone(), payload)
+            .set_if_generation_match(0);
         if let Some(meta) = metadata {
             req = req.set_metadata(meta.clone());
         }
@@ -206,6 +213,19 @@ impl StorageProvider for GcsStorage {
                     "Successfully uploaded to GCS: key={}, size={} bytes, duration={}ms",
                     object_path, size, duration_ms
                 );
+                counter!(
+                    "storage_operations_total",
+                    "backend" => "gcs",
+                    "operation" => "upload",
+                    "bucket" => self.bucket.clone(),
+                    "status" => "success"
+                )
+                .increment(1);
+                Ok(())
+            }
+            // 412: the "only if absent" precondition failed, so the object exists.
+            Ok(Err(e)) if e.http_status_code() == Some(412) => {
+                debug!("GCS object already exists, counted as stored: key={}", object_path);
                 counter!(
                     "storage_operations_total",
                     "backend" => "gcs",
