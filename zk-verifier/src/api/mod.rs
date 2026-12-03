@@ -201,10 +201,14 @@ pub struct SignerAddressResponse {
     pub address: String,
 }
 
-/// The one body every temporary failure answers with, next to a 503. Shedding,
-/// a storage outage and a StoreCts outage look the same to the caller on
-/// purpose: a cause or a `Retry-After` would tell a flooder that the service as
-/// a whole is degraded. The cause goes to the logs and metrics only.
+/// The one body every temporary failure answers with, next to a 503: a shed,
+/// a storage outage and a StoreCts outage. It names no cause and carries no
+/// `Retry-After`, which would tell a flooder that the service as a whole is
+/// degraded. The cause goes to the logs and metrics only.
+///
+/// Load shedding itself still shows: a shed answers at once, and it runs before
+/// the request's own checks, so a proof that would fail gets a 503 instead of
+/// its 400 while the service sheds.
 const TEMPORARY_FAILURE: &str = "temporary failure, try again";
 
 /// Body for a fault in the service's own setup (IAM, bucket, config). The

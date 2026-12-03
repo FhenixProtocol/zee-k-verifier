@@ -96,7 +96,7 @@ impl GcsStorage {
 
     /// Classify a gax error into the appropriate StorageError variant.
     /// Mapping is bucketed by HTTP status to preserve the downstream retry contract
-    /// (Network/Timeout/Generic are retryable; PermissionDenied/NotFound are not).
+    /// (Network/Timeout/Generic are retryable; PermissionDenied/NotFound/Rejected are not).
     fn classify_error(e: &GaxError) -> StorageError {
         let msg = e.to_string();
         match e.http_status_code() {
@@ -108,6 +108,11 @@ impl GcsStorage {
             }
             Some(code) if code == 429 || (500..=599).contains(&code) => {
                 StorageError::Network(format!("GCS server error {}: {}", code, msg))
+            }
+            // Any other 4xx: GCS refuses this exact request, so a retry gets
+            // the same answer.
+            Some(code) if (400..=499).contains(&code) => {
+                StorageError::Rejected(format!("GCS error {}: {}", code, msg))
             }
             Some(code) => StorageError::Generic(format!("GCS error {}: {}", code, msg)),
             // No HTTP status: transport / DNS / connect failure. Treat as retryable Network
@@ -181,7 +186,12 @@ impl StorageProvider for GcsStorage {
         let mut req = self
             .storage
             .write_object(self.parent.clone(), object_path.clone(), payload)
-            .set_if_generation_match(0);
+            .set_if_generation_match(0)
+            // The precondition alone makes the client count the write as
+            // idempotent and retry it by itself, for up to `upload_timeout`
+            // (300 s in production). `StorageManager` is the one retry layer:
+            // it gives up in seconds, so a GCS outage answers a fast 503.
+            .with_idempotency(false);
         if let Some(meta) = metadata {
             req = req.set_metadata(meta.clone());
         }
@@ -514,6 +524,30 @@ mod tests {
             data.extend_from_slice(&chunk);
         }
         assert_eq!(data, payload);
+    }
+
+    /// A second upload of an existing key succeeds, so a resend after a partial
+    /// write does not fail. Real GCS answers it with 412, which counts as
+    /// stored; fake-gcs-server ignores the precondition and overwrites, so the
+    /// 412 path itself needs real GCS (dev).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires running fake-gcs-server + mock-gce-metadata; see comment above"]
+    async fn e2e_upload_of_an_existing_key_counts_as_stored() {
+        ensure_mock_mds();
+        let endpoint = e2e_endpoint().expect("FAKE_GCS_URL must be set");
+        let storage = GcsStorage::new(&e2e_config(&endpoint))
+            .await
+            .expect("GcsStorage::new should succeed against fake-gcs-server");
+
+        // Unique per run, so the first upload is a real create.
+        let key = format!("{:064x}", rand::random::<u128>());
+        let base = "cofhe/v2/chain/8453/security-zone/0/verified-inputs";
+
+        storage.upload(&key, b"first", None, Some(base), None).await.expect("create");
+        storage
+            .upload(&key, b"second", None, Some(base), None)
+            .await
+            .expect("an existing object counts as stored");
     }
 
     #[tokio::test(flavor = "multi_thread")]

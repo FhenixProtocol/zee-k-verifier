@@ -34,6 +34,11 @@ pub enum StorageError {
     #[strum(serialize = "serialization")]
     Serialization(String),
 
+    /// The backend refuses this exact request; a retry gets the same answer
+    #[error("Request rejected: {0}")]
+    #[strum(serialize = "rejected")]
+    Rejected(String),
+
     /// Generic storage backend error (catch-all)
     #[error("Storage error: {0}")]
     #[strum(serialize = "generic")]
