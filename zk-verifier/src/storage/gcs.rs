@@ -187,11 +187,11 @@ impl StorageProvider for GcsStorage {
             .storage
             .write_object(self.parent.clone(), object_path.clone(), payload)
             .set_if_generation_match(0)
-            // The precondition alone makes the client count the write as
-            // idempotent and retry it by itself, for up to `upload_timeout`
-            // (300 s in production). `StorageManager` is the one retry layer:
-            // it gives up in seconds, so a GCS outage answers a fast 503.
-            .with_idempotency(false);
+            // `StorageManager` is the one retry layer, and it gives up in
+            // seconds. The client's default policy would also retry by itself
+            // (connect and auth errors always; 5xx too once the precondition
+            // makes the write idempotent) until `upload_timeout`.
+            .with_retry_policy(google_cloud_gax::retry_policy::NeverRetry);
         if let Some(meta) = metadata {
             req = req.set_metadata(meta.clone());
         }
@@ -526,10 +526,9 @@ mod tests {
         assert_eq!(data, payload);
     }
 
-    /// A second upload of an existing key succeeds, so a resend after a partial
-    /// write does not fail. Real GCS answers it with 412, which counts as
-    /// stored; fake-gcs-server ignores the precondition and overwrites, so the
-    /// 412 path itself needs real GCS (dev).
+    /// A second upload of an existing key gets 412 and counts as stored, so a
+    /// resend after a partial write does not fail. fake-gcs-server enforces the
+    /// precondition on the multipart upload this client sends, as GCS does.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires running fake-gcs-server + mock-gce-metadata; see comment above"]
     async fn e2e_upload_of_an_existing_key_counts_as_stored() {

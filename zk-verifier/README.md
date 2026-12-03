@@ -104,7 +104,7 @@ The `StoreCts` request shape is defined by `StoreCtsRequest` in `zk-verifier/src
 
 - Signature verification uses the EVM ECDSA scheme (secp256k1 with keccak256).
 - The service runs the external writes in parallel: the `StoreCts` call and the GCS writes. Any failure fails the whole request, and the client must retry.
-- Writes retry with exponential backoff. Each `StoreCts` attempt times out after 10 s.
+- Writes retry with exponential backoff. Each `StoreCts` attempt times out after 10 s, and each GCS write after 30 s.
 - A GCS write creates the object only if it is absent, and an existing object counts as stored. So a retry after a partial failure succeeds. If the `StoreCts` call fails after the GCS writes succeed, those GCS objects stay in the bucket, and the retry finds them.
 
 ## Metrics

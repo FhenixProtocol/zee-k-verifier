@@ -326,6 +326,15 @@ impl AppState {
     }
 }
 
+/// Why a StoreCts call failed.
+enum StoreCtsFailure {
+    /// A 4xx: the ct-server refuses this exact request. A retry gets the same
+    /// answer, and the fault is in this service's setup, so it answers 500.
+    Refused(String),
+    /// No answer, or a 5xx: a retry may succeed.
+    Temporary(String),
+}
+
 // Internal function to update CT via HTTP call
 #[metrics_utils_macros::measured_async_function()]
 async fn store_cts_internally(
@@ -333,7 +342,7 @@ async fn store_cts_internally(
     endpoint: &str,
     chain_id: u32,
     updates: Vec<StoreCtsEntry>,
-) -> Result<(), String> {
+) -> Result<(), StoreCtsFailure> {
     let endpoint = endpoint.to_string() + "/StoreCts"; // todo shouldn't be hardcoded
     let request = StoreCtsRequest { cts: updates, chain_id, signature: "toml".to_string() }; // todo replace mock signature
     match client
@@ -344,10 +353,18 @@ async fn store_cts_internally(
         .await
     {
         Ok(response) if response.status().is_success() => Ok(()),
-        Ok(response) => {
-            Err(format!("Service returned error at endpoint {}: {}", endpoint, response.status()))
-        }
-        Err(e) => Err(format!("Failed to contact service at endpoint {}: {}", endpoint, e)),
+        Ok(response) if response.status().is_client_error() => Err(StoreCtsFailure::Refused(
+            format!("Service refused the request at endpoint {}: {}", endpoint, response.status()),
+        )),
+        Ok(response) => Err(StoreCtsFailure::Temporary(format!(
+            "Service returned error at endpoint {}: {}",
+            endpoint,
+            response.status()
+        ))),
+        Err(e) => Err(StoreCtsFailure::Temporary(format!(
+            "Failed to contact service at endpoint {}: {}",
+            endpoint, e
+        ))),
     }
 }
 
@@ -359,7 +376,7 @@ async fn store_cts_internally_retryable(
     security_zone: u8,
     max_retries: u32,
     initial_delay_ms: u64,
-) -> Result<(), String> {
+) -> Result<(), StoreCtsFailure> {
     let client = reqwest::Client::new();
     let ct_hashes = verified_cts
         .iter()
@@ -397,13 +414,20 @@ async fn store_cts_internally_retryable(
                 record_store_cts_outcome("success", started);
                 return Ok(());
             }
-            Err(e) => {
+            Err(StoreCtsFailure::Refused(e)) => {
+                record_store_cts_outcome("error", started);
+                return Err(StoreCtsFailure::Refused(format!(
+                    "StoreCts refused the ciphertexts for {}: {}",
+                    log_context, e
+                )));
+            }
+            Err(StoreCtsFailure::Temporary(e)) => {
                 if retries_left == 0 {
                     record_store_cts_outcome("error", started);
-                    return Err(format!(
+                    return Err(StoreCtsFailure::Temporary(format!(
                         "Failed to store ciphertexts internally after {} attempts for {}: {}",
                         max_retries, log_context, e
-                    ));
+                    )));
                 }
                 warn!(
                     "Failed to store ciphertexts internally (retries left: {}) for {}: {}",
@@ -640,7 +664,14 @@ async fn persist_cts(
             1000, // todo make configurable
         )
         .await
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("store_cts failed: {}", e)))
+        .map_err(|e| match e {
+            StoreCtsFailure::Refused(e) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, format!("store_cts failed: {}", e))
+            }
+            StoreCtsFailure::Temporary(e) => {
+                (StatusCode::SERVICE_UNAVAILABLE, format!("store_cts failed: {}", e))
+            }
+        })
     };
 
     #[cfg(not(feature = "store-cts"))]

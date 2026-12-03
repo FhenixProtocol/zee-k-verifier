@@ -438,6 +438,44 @@ mod tests {
         assert_eq!(body["data"]["message"], "temporary failure, try again");
     }
 
+    /// A StoreCts 4xx is a refusal: the request answers 500 at once instead of
+    /// retrying for 31 s and then answering the retryable 503.
+    #[cfg(feature = "store-cts")]
+    #[test_log::test(tokio::test)]
+    async fn store_cts_refusal_answers_500_without_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let cts_server = Router::new().route(
+            "/StoreCts",
+            post(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::BAD_REQUEST }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, cts_server).await.unwrap() });
+
+        let (verifier, server_key, body) = valid_verify_setup();
+        let state = test_state(verifier, server_key, endpoint, 4, 4);
+        let app = api::create_router().with_state(state);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/verifyBatch")
+            .header("Content-Type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response: Response = ServiceExt::oneshot(app, request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["data"]["message"], "internal error");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a refusal must not be retried");
+    }
+
     /// Concurrency gate: with VERIFY_CONCURRENCY = 1, only one verify may run at
     /// a time. We hold the sole CPU permit from the test, fire a `/verifyBatch`, and
     /// assert it is still blocked (has not responded) while the permit is held;
