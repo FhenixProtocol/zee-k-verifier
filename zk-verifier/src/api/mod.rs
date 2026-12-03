@@ -328,8 +328,9 @@ impl AppState {
 
 /// Why a StoreCts call failed.
 enum StoreCtsFailure {
-    /// A 4xx: the ct-server refuses this exact request. A retry gets the same
-    /// answer, and the fault is in this service's setup, so it answers 500.
+    /// A 4xx other than 408 and 429: the ct-server refuses this exact request.
+    /// A retry gets the same answer, and the fault is in this service's setup,
+    /// so it answers 500.
     Refused(String),
     /// No answer, or a 5xx: a retry may succeed.
     Temporary(String),
@@ -353,9 +354,16 @@ async fn store_cts_internally(
         .await
     {
         Ok(response) if response.status().is_success() => Ok(()),
-        Ok(response) if response.status().is_client_error() => Err(StoreCtsFailure::Refused(
-            format!("Service refused the request at endpoint {}: {}", endpoint, response.status()),
-        )),
+        Ok(response)
+            if response.status().is_client_error()
+                && !matches!(response.status().as_u16(), 408 | 429) =>
+        {
+            Err(StoreCtsFailure::Refused(format!(
+                "Service refused the request at endpoint {}: {}",
+                endpoint,
+                response.status()
+            )))
+        }
         Ok(response) => Err(StoreCtsFailure::Temporary(format!(
             "Service returned error at endpoint {}: {}",
             endpoint,
@@ -695,8 +703,14 @@ async fn persist_cts(
         error!("Store-cts endpoint failed: {}", msg);
     }
 
-    // Return the first error encountered (with generic message to client)
-    if let Some((status, _)) = external_err.or(store_cts_err) {
+    // A setup fault (500) wins over a temporary failure: a resend would fail
+    // the same way, so the client must not be told to retry.
+    let failure = [external_err, store_cts_err]
+        .into_iter()
+        .flatten()
+        .find(|(status, _)| *status != StatusCode::SERVICE_UNAVAILABLE)
+        .or(external_err.or(store_cts_err));
+    if let Some((status, _)) = failure {
         let message = if *status == StatusCode::SERVICE_UNAVAILABLE {
             TEMPORARY_FAILURE
         } else {

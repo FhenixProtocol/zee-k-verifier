@@ -187,10 +187,10 @@ impl StorageProvider for GcsStorage {
             .storage
             .write_object(self.parent.clone(), object_path.clone(), payload)
             .set_if_generation_match(0)
-            // `StorageManager` is the one retry layer, and it gives up in
-            // seconds. The client's default policy would also retry by itself
-            // (connect and auth errors always; 5xx too once the precondition
-            // makes the write idempotent) until `upload_timeout`.
+            // `StorageManager` is the one retry layer, and `upload_timeout`
+            // caps each of its attempts. The client's default policy would also
+            // retry inside one attempt (connect and auth errors always; 5xx too
+            // once the precondition makes the write idempotent).
             .with_retry_policy(google_cloud_gax::retry_policy::NeverRetry);
         if let Some(meta) = metadata {
             req = req.set_metadata(meta.clone());
@@ -547,6 +547,19 @@ mod tests {
             .upload(&key, b"second", None, Some(base), None)
             .await
             .expect("an existing object counts as stored");
+
+        // The second upload must not overwrite: the 412 path, not a silent replace.
+        let object_path = generate_object_key(&key, &Some(base.to_string()), None);
+        let parent = format!("projects/_/buckets/{}", E2E_BUCKET);
+        let reader_client =
+            Storage::builder().with_endpoint(&endpoint).build().await.expect("Storage::builder");
+        let mut reader =
+            reader_client.read_object(parent, object_path).send().await.expect("read_object");
+        let mut data = Vec::new();
+        while let Some(chunk) = reader.next().await.transpose().expect("chunk") {
+            data.extend_from_slice(&chunk);
+        }
+        assert_eq!(data, b"first");
     }
 
     #[tokio::test(flavor = "multi_thread")]
