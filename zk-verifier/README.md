@@ -52,6 +52,18 @@ Three contracts a client must honor:
 
 The `signature` is the 64-byte `r || s` in hex. `recid` is the recovery id (`0–3`). Append `recid` as the 65th byte for the EVM `r || s || v` form.
 
+### Errors
+
+| Status | Meaning | Retry? |
+|---|---|---|
+| 200 | Verified and signed. A resend of the same request is safe. | No need. |
+| 4xx | Problem with the request: bad JSON, bad contract address, empty batch, or a proof that does not verify. | No. Fix the request. |
+| 500 | Server fault. | No. |
+| 503 | Temporary failure. No signature is returned. | Yes. Send the same request again after a backoff with jitter. |
+| other 5xx | Temporary failure, for example from the load balancer. | Yes, the same as 503. |
+
+Every 503 has the same body, `temporary failure, try again`, and no `Retry-After`. The cause stays in the logs and metrics.
+
 ### The signed digest
 
 The service creates ONE signature over the whole batch. The digest is a hash of hashes: one keccak256 commitment per ciphertext, folded by a second keccak256 in `ciphertexts` order.
@@ -92,8 +104,8 @@ The `StoreCts` request shape is defined by `StoreCtsRequest` in `zk-verifier/src
 
 - Signature verification uses the EVM ECDSA scheme (secp256k1 with keccak256).
 - The service runs the external writes in parallel: the `StoreCts` call and the GCS writes. Any failure fails the whole request, and the client must retry.
-- Writes retry with exponential backoff.
-- A partial failure can orphan objects. If the `StoreCts` call fails after the GCS writes succeed, those GCS objects remain. The client gets an error and should retry.
+- Writes retry with exponential backoff. Each `StoreCts` attempt times out after 10 s, and each GCS write after 30 s.
+- A GCS write creates the object only if it is absent, and an existing object counts as stored. So a retry after a partial failure succeeds. If the `StoreCts` call fails after the GCS writes succeed, those GCS objects stay in the bucket, and the retry finds them.
 
 ## Metrics
 
