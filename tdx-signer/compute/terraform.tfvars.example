@@ -105,9 +105,13 @@ gke_pod_cidr = "10.100.0.0/16"
 # Rules set inline, added next to the file's. Each matches on exactly one of
 # src_ip_ranges or expression (CEL). description defaults to "".
 # armor_rules = [
-#   { priority = 1000, action = "deny(403)", expression = "request.method != 'GET'" },
-#   { priority = 900, action = "allow", description = "Operator", src_ip_ranges = ["192.0.2.1/32"] },
+#   { priority = 500, action = "allow", description = "Office", src_ip_ranges = ["192.0.2.0/24"] },
+#   { priority = 600, action = "deny(403)", expression = "request.path.matches('/internal/.*')" },
 # ]
+#
+# The file's rules and these are the whole custom set: an apply removes a rule
+# that exists in the console and is not declared. To adopt one, declare it,
+# then run `terraform apply -refresh-only` before the next plan.
 
 # DDoS protection. The defaults enable Adaptive Protection and a per-IP rate
 # limit. The threshold counts one source IP, so callers sharing an egress IP —
@@ -159,4 +163,9 @@ gke_pod_cidr = "10.100.0.0/16"
 # proxy_negs = [
 #   "https://www.googleapis.com/compute/v1/projects/my-compute-project/zones/europe-west1-b/networkEndpointGroups/<namespace>-ct-conformance-proxy",
 # ]
-# lb_default_backend = "vm"   # "proxy" sends all public traffic to the proxy; needs proxy_negs
+# lb_default_backend = "vm"   # "proxy" sends all public traffic to the proxy; needs proxy_negs and enable_proxy_path
+#
+# Order, one apply each: enable_proxy_path; the cluster's endpoint and firewall
+# (cluster terraform); proxy_negs, then wait until that backend is healthy;
+# lb_default_backend = "proxy". Never change armor_rules in the same apply as
+# lb_default_backend: the policy updates before the URL map.

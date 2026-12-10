@@ -927,8 +927,8 @@ resource "google_compute_url_map" "zee_k_verifier" {
 
   lifecycle {
     precondition {
-      condition     = var.lb_default_backend == "vm" || length(var.proxy_negs) > 0
-      error_message = "lb_default_backend = \"proxy\" needs proxy_negs: the proxy backend has no NEGs to serve from."
+      condition     = var.lb_default_backend == "vm" || (length(var.proxy_negs) > 0 && var.enable_proxy_path)
+      error_message = "lb_default_backend = \"proxy\" needs proxy_negs and enable_proxy_path: the proxy needs NEGs to serve from and the private path to reach the verifier."
     }
   }
 }

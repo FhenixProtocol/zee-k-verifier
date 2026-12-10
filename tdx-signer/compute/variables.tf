@@ -207,7 +207,7 @@ variable "armor_rules" {
     expression    = optional(string)
   }))
   default     = []
-  description = "Cloud Armor rules set inline, added next to those from armor_rules_file. Each rule matches on exactly one of src_ip_ranges or expression (a CEL expression, e.g. \"request.method != 'GET'\")."
+  description = "Cloud Armor rules set inline, added next to those from armor_rules_file. Each rule matches on exactly one of src_ip_ranges or expression (a CEL expression, e.g. \"request.path.matches('/internal/.*')\")."
 
   validation {
     condition     = alltrue([for r in var.armor_rules : (r.src_ip_ranges == null) != (r.expression == null)])
