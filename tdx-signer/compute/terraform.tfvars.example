@@ -102,6 +102,17 @@ gke_pod_cidr = "10.100.0.0/16"
 # to keep the default allow-all policy.
 # armor_rules_file = "armor_rules.json"
 
+# Rules set inline, added next to the file's. Each matches on exactly one of
+# src_ip_ranges or expression (CEL). description defaults to "".
+# armor_rules = [
+#   { priority = 500, action = "allow", description = "Office", src_ip_ranges = ["192.0.2.0/24"] },
+#   { priority = 600, action = "deny(403)", expression = "request.path.matches('/internal/.*')" },
+# ]
+#
+# The file's rules and these are the whole custom set: an apply removes a rule
+# that exists in the console and is not declared. To adopt one, declare it,
+# then run `terraform apply -refresh-only` before the next plan.
+
 # DDoS protection. The defaults enable Adaptive Protection and a per-IP rate
 # limit. The threshold counts one source IP, so callers sharing an egress IP —
 # a GKE cluster behind Cloud NAT — count as one client: measure the caller's
@@ -138,3 +149,23 @@ gke_pod_cidr = "10.100.0.0/16"
 # # Optional — enable private DNS instead of using the endpoint IP directly:
 # # enable_psc_dns = true
 # # psc_dns_zone   = "ct-server.internal."
+
+# ── ct-conformance-proxy (GKE proxy in front of the verifier) ────────────────
+#
+# Private path: publishes the verifier on :3001 to the cluster over PSC. The
+# cluster creates its own endpoint to the proxy_service_attachment output.
+# enable_proxy_path      = true
+# proxy_only_subnet_cidr = "10.0.4.0/26"   # created in the Confidential Space VPC
+# proxy_psc_nat_cidr     = "10.0.3.0/29"   # created in the Confidential Space VPC
+#
+# Public path: the proxy's NEGs as a second LB backend, same Cloud Armor policy.
+#   gcloud compute network-endpoint-groups list --filter='name=<namespace>-ct-conformance-proxy' --format='value(selfLink)'
+# proxy_negs = [
+#   "https://www.googleapis.com/compute/v1/projects/my-compute-project/zones/europe-west1-b/networkEndpointGroups/<namespace>-ct-conformance-proxy",
+# ]
+# lb_default_backend = "vm"   # "proxy" sends all public traffic to the proxy; needs proxy_negs and enable_proxy_path
+#
+# Order, one apply each: enable_proxy_path; the cluster's endpoint and firewall
+# (cluster terraform); proxy_negs, then wait until that backend is healthy;
+# lb_default_backend = "proxy". Never change armor_rules in the same apply as
+# lb_default_backend: the policy updates before the URL map.
