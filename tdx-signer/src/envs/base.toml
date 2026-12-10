@@ -31,5 +31,5 @@ endpoint = "SET_VIA_STORE_CTS_ENDPOINT"
 [storage]
 backend             = "gcs"
 retry_config        = { max_retries = 5, initial_delay_ms = 100, max_delay_ms = 5000 }
-upload_timeout_secs = 300
+upload_timeout_secs = 30
 storage_endpoint    = "https://storage.googleapis.com"
