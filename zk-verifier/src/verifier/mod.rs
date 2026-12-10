@@ -4,7 +4,9 @@ pub mod traits;
 use k256::ecdsa::{RecoveryId, Signature};
 use rust_common::log::{debug, error, info, trace};
 use sha3::{Digest, Keccak256};
-use tfhe::prelude::CiphertextList;
+use tfhe::integer::ciphertext::IntegerProvenCompactCiphertextListConformanceParams;
+use tfhe::prelude::{CiphertextList, Tagged};
+use tfhe::safe_serialization::safe_deserialize_conformant;
 use tfhe::zk::CompactPkeCrs;
 use tfhe::{CompactPublicKey, FheTypes, ProvenCompactCiphertextList};
 use traits::SerializeIndex;
@@ -12,6 +14,17 @@ use traits::SerializeIndex;
 use crate::signer::ecdsa::{CtMessageHash, SignCtExt, Signer};
 use crate::signer::evm_address::EvmAddress;
 use crate::verifier::error::{Result, VerifierError};
+
+/// Largest serialized packed list accepted. The request body is capped at 2 MiB
+/// and carries the list as hex.
+const MAX_LIST_BYTES: u64 = 1 << 20;
+
+/// Longest tfhe deserialization error passed on to the client and the log.
+const MAX_ERROR_CHARS: usize = 256;
+
+/// Most bits one batch holds, counted by [`value_bits`]. The SDK refuses to
+/// send a larger batch.
+const MAX_BATCH_BITS: u32 = 2048;
 
 /// A verified, expanded ciphertext together with the per-ciphertext commitment
 /// computed for it: `keccak256(ct_hash || ct_type || sz || acc_addr ||
@@ -48,6 +61,53 @@ impl Verifier {
         info!("Verifier initialized with signer address: {}", EvmAddress::from(&signer));
 
         Self { pk, crs, signer }
+    }
+
+    /// Deserialize a caller's packed list and require it to match the network
+    /// parameters, carry the public key's tag, be non-empty and hold at most
+    /// [`MAX_BATCH_BITS`].
+    ///
+    /// The error text goes to the client.
+    pub fn read_list(
+        &self,
+        bytes: &[u8],
+    ) -> std::result::Result<ProvenCompactCiphertextList, String> {
+        // Only packed lists are accepted, as the SDK builds them.
+        let params = IntegerProvenCompactCiphertextListConformanceParams::from_crs_and_parameters(
+            self.pk.parameters(),
+            &self.crs,
+        );
+
+        let mut rest = bytes;
+        let list: ProvenCompactCiphertextList =
+            safe_deserialize_conformant(&mut rest, MAX_LIST_BYTES, &params).map_err(|e| {
+                let reason: String = e.to_string().chars().take(MAX_ERROR_CHARS).collect();
+                format!("failed to deserialize packed list: safe_deserialize failed: {reason}")
+            })?;
+
+        // The verifier stores the bytes as it received them.
+        if !rest.is_empty() {
+            return Err("packed list has trailing bytes".to_string());
+        }
+
+        // A list carries the tag of the key it was built with.
+        if list.tag() != self.pk.tag() {
+            return Err("packed list tag does not match the public key".to_string());
+        }
+
+        // The signer refuses an empty batch too. Refuse it before the proof check.
+        if list.is_empty() {
+            return Err("packed list is empty".to_string());
+        }
+
+        // The SDK sends no larger batch.
+        let bits: Option<u32> =
+            (0..list.len()).map(|index| list.get_kind_of(index).and_then(value_bits)).sum();
+        match bits {
+            Some(bits) if bits <= MAX_BATCH_BITS => Ok(list),
+            Some(bits) => Err(format!("packed list holds {bits} bits, more than {MAX_BATCH_BITS}")),
+            None => Err("packed list holds a value with no fixed bit width".to_string()),
+        }
     }
 
     /// Verify the proof, expand the ciphertexts, and compute each ciphertext's
@@ -182,8 +242,9 @@ impl Verifier {
     /// The signature covers `keccak256(hash_0 || hash_1 || ... || hash_n)`, where
     /// each `hash_i` is the per-ciphertext message hash. Since each `hash_i`
     /// already binds `contract_addr`, the batch digest inherits that binding.
+    // Not public: a list reaches the proof check only through `read_list`.
     #[metrics_utils_macros::measured_function()]
-    pub fn verify_and_sign_batch(
+    pub(crate) fn verify_and_sign_batch(
         &self,
         proven_cts: ProvenCompactCiphertextList,
         account_addr: &str,
@@ -250,6 +311,18 @@ impl Verifier {
     }
 }
 
+/// The bits a value counts for, as the SDK counts them: 1 for a bool, N for an
+/// N-bit integer. `None` for a kind with no fixed width.
+fn value_bits(kind: FheTypes) -> Option<u32> {
+    if kind == FheTypes::Bool {
+        return Some(1);
+    }
+    // tfhe has no public width for a kind. Every integer variant is named for
+    // its width: Uint160, Int64.
+    let name = format!("{kind:?}");
+    name.strip_prefix("Uint").or_else(|| name.strip_prefix("Int"))?.parse().ok()
+}
+
 #[cfg(feature = "mock-keys")]
 use tfhe::shortint::{
     parameters::{CompactPublicKeyEncryptionParameters, ShortintKeySwitchingParameters},
@@ -266,14 +339,25 @@ impl Verifier {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZero;
+
     use k256::ecdsa::hazmat::DigestPrimitive;
     use k256::sha2::Digest;
     use k256::Secp256k1;
     use rand::RngCore;
     use sha3::Keccak256;
     use signature::hazmat::PrehashVerifier;
-    use tfhe::zk::ZkComputeLoad;
-    use tfhe::{set_server_key, CompactPublicKey, CompressedFheUint64, FheTypes, ServerKey};
+    use tfhe::integer::ciphertext::DataKind;
+    use tfhe::shortint::ciphertext::{CompactCiphertextList, Degree};
+    use tfhe::shortint::parameters::{
+        CarryModulus, CompactCiphertextListExpansionKind, MessageModulus,
+    };
+    use tfhe::shortint::PBSOrder;
+    use tfhe::zk::{CompactPkeProof, ZkComputeLoad};
+    use tfhe::{
+        set_server_key, CompactCiphertextListBuilder, CompactPublicKey, CompressedFheUint64,
+        FheTypes, ServerKey, Tag,
+    };
 
     use super::*;
 
@@ -522,6 +606,163 @@ mod tests {
         )
         .unwrap();
         assert_ne!(recovered_key, *verifying_key);
+    }
+
+    const LIST_METADATA: &[u8] = b"metadata";
+
+    /// The plain serde layout of a `ProvenCompactCiphertextList`. The tests use
+    /// it to set fields the tfhe builder does not expose.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct ListLayout {
+        proved_lists: Vec<(CompactCiphertextList, CompactPkeProof)>,
+        info: Vec<DataKind>,
+        tag: Tag,
+    }
+
+    /// `list` after `change` edits its layout, as the bytes a caller sends.
+    fn with_layout(
+        list: &ProvenCompactCiphertextList,
+        change: impl FnOnce(&mut ListLayout),
+    ) -> Vec<u8> {
+        let mut layout: ListLayout =
+            bincode::deserialize(&bincode::serialize(list).unwrap()).unwrap();
+        change(&mut layout);
+        let changed: ProvenCompactCiphertextList =
+            bincode::deserialize(&bincode::serialize(&layout).unwrap()).unwrap();
+        rust_common::safe_serde::serialize(&changed).unwrap()
+    }
+
+    fn no_casting(layout: &mut ListLayout) {
+        for (blocks, _proof) in &mut layout.proved_lists {
+            blocks.expansion_kind =
+                CompactCiphertextListExpansionKind::NoCasting(PBSOrder::KeyswitchBootstrap);
+        }
+    }
+
+    fn message_only_degree(layout: &mut ListLayout) {
+        for (blocks, _proof) in &mut layout.proved_lists {
+            blocks.degree = Degree::new(blocks.message_modulus.0 - 1);
+        }
+    }
+
+    /// Fields a caller can set freely.
+    #[test]
+    fn read_list_rejects_a_list_that_does_not_match_the_network_parameters() {
+        let (crs, _server_key, public_key) = setup_tfhers();
+        let verifier =
+            Verifier::new(crs.clone(), public_key.clone(), Signer::from_bytes(&[1u8; 32]).unwrap());
+        let valid = create_proven_list(&public_key, &crs, LIST_METADATA);
+        assert!(verifier.read_list(&rust_common::safe_serde::serialize(&valid).unwrap()).is_ok());
+
+        let changes: [(&str, fn(&mut ListLayout)); 8] = [
+            ("expansion kind", no_casting),
+            ("degree", message_only_degree),
+            ("expansion kind and degree", |layout| {
+                no_casting(layout);
+                message_only_degree(layout);
+            }),
+            ("message modulus", |layout| {
+                layout.proved_lists[0].0.message_modulus = MessageModulus(2)
+            }),
+            ("carry modulus", |layout| layout.proved_lists[0].0.carry_modulus = CarryModulus(2)),
+            ("one more kind", |layout| layout.info.push(DataKind::Boolean)),
+            ("one large kind", |layout| {
+                layout.info = vec![DataKind::Unsigned(NonZero::new(usize::MAX / 2).unwrap())]
+            }),
+            ("two largest kinds", |layout| {
+                layout.info = vec![DataKind::Unsigned(NonZero::<usize>::MAX); 2]
+            }),
+        ];
+
+        for (field, change) in changes {
+            let bytes = with_layout(&valid, change);
+
+            let unchecked: ProvenCompactCiphertextList =
+                rust_common::safe_serde::deserialize(&bytes).unwrap();
+            assert!(unchecked.verify(&crs, &public_key, LIST_METADATA).is_valid(), "{field}");
+
+            let refusal = verifier.read_list(&bytes).err().unwrap_or_else(|| panic!("{field}"));
+            assert!(
+                refusal.starts_with("failed to deserialize packed list: safe_deserialize failed:"),
+                "{field}: {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_list_rejects_trailing_bytes() {
+        let (crs, _server_key, public_key) = setup_tfhers();
+        let verifier =
+            Verifier::new(crs.clone(), public_key.clone(), Signer::from_bytes(&[1u8; 32]).unwrap());
+        let list = create_proven_list(&public_key, &crs, LIST_METADATA);
+        let mut bytes = rust_common::safe_serde::serialize(&list).unwrap();
+        bytes.push(0);
+
+        assert_eq!(
+            verifier.read_list(&bytes).err(),
+            Some("packed list has trailing bytes".to_string())
+        );
+    }
+
+    /// What `read_list` answers for the values `push` adds, proved and
+    /// serialized as the SDK sends them.
+    fn read_list_of(
+        push: impl FnOnce(&mut CompactCiphertextListBuilder),
+    ) -> std::result::Result<ProvenCompactCiphertextList, String> {
+        let (crs, _server_key, public_key) = setup_tfhers();
+        let verifier =
+            Verifier::new(crs.clone(), public_key.clone(), Signer::from_bytes(&[1u8; 32]).unwrap());
+        let mut builder = ProvenCompactCiphertextList::builder(&public_key);
+        push(&mut builder);
+        let list =
+            builder.build_with_proof_packed(&crs, LIST_METADATA, ZkComputeLoad::Verify).unwrap();
+
+        verifier.read_list(&rust_common::safe_serde::serialize(&list).unwrap())
+    }
+
+    /// 2048 bits, half of them in signed values.
+    fn push_full_batch(builder: &mut CompactCiphertextListBuilder) {
+        for _ in 0..8 {
+            builder.push(1u128);
+        }
+        for _ in 0..16 {
+            builder.push(-1i64);
+        }
+    }
+
+    #[test]
+    fn read_list_rejects_a_tag_the_public_key_does_not_have() {
+        let (crs, _server_key, public_key) = setup_tfhers();
+        let verifier =
+            Verifier::new(crs.clone(), public_key.clone(), Signer::from_bytes(&[1u8; 32]).unwrap());
+        let valid = create_proven_list(&public_key, &crs, LIST_METADATA);
+
+        let bytes = with_layout(&valid, |layout| layout.tag.set_data(b"another tag"));
+
+        assert_eq!(
+            verifier.read_list(&bytes).err(),
+            Some("packed list tag does not match the public key".to_string())
+        );
+    }
+
+    #[test]
+    fn read_list_rejects_an_empty_list() {
+        assert_eq!(read_list_of(|_| {}).err(), Some("packed list is empty".to_string()));
+    }
+
+    #[test]
+    fn read_list_accepts_a_batch_of_exactly_the_sdk_bit_limit() {
+        assert!(read_list_of(push_full_batch).is_ok());
+    }
+
+    #[test]
+    fn read_list_rejects_a_batch_one_bit_over_the_sdk_limit() {
+        let one_over = read_list_of(|builder| {
+            push_full_batch(builder);
+            builder.push(true);
+        });
+
+        assert_eq!(one_over.err(), Some("packed list holds 2049 bits, more than 2048".to_string()));
     }
 
     fn setup_tfhers() -> (CompactPkeCrs, ServerKey, CompactPublicKey) {

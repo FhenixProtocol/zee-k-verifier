@@ -18,7 +18,8 @@ use metrics_exporter_prometheus::{
 };
 use rust_common::log::{debug, error, trace, warn};
 use serde::{Deserialize, Serialize};
-use tfhe::{set_server_key, ProvenCompactCiphertextList, ServerKey};
+use sha3::{Digest, Keccak256};
+use tfhe::{set_server_key, ServerKey};
 use tokio::sync::Semaphore;
 
 #[cfg(feature = "external-storage")]
@@ -707,7 +708,12 @@ async fn verify_and_sign_batch(
     {
         Ok(result) => result,
         Err((status, message)) => {
-            error!("Batch verification failed: {}", message);
+            error!(
+                "Batch verification failed: {:?} (packed list: {} bytes, keccak256 0x{})",
+                message,
+                packed_list_bytes.len(),
+                hex_crate::encode(Keccak256::digest(&packed_list_bytes))
+            );
             return (status, Json(BatchVerifyResponse::Error { message })).into_response();
         }
     };
@@ -764,10 +770,9 @@ fn verify_and_sign_batch_impl(
     chain_id: u32,
     contract_address: String,
 ) -> Result<VerifiedBatch, String> {
-    let packed_list: ProvenCompactCiphertextList = {
+    let packed_list = {
         let _t = crate::telemetry::StepTimer::start("deserialize");
-        rust_common::safe_serde::deserialize(packed_list_bytes.as_slice())
-            .map_err(|e| format!("failed to deserialize packed list: {e}"))?
+        state.zk_verifier.read_list(&packed_list_bytes)?
     };
 
     let result = state

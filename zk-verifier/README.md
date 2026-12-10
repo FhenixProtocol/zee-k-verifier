@@ -29,10 +29,11 @@ The routes are defined in `zk-verifier/src/api/mod.rs` (`create_router`).
 
 The request fields are defined by `VerifyRequest` in `zk-verifier/src/api/mod.rs`.
 
-Two contracts a client must honor:
+Contracts a client must honor:
 
 - `contract_address` is **required**. It is part of the proof metadata and of every signed message, so a proof verifies only for the contract it was built for.
 - The service rejects a `packed_list` with **zero ciphertexts** with `400`. A batch of zero has no digest to commit to. Folding zero hashes yields the constant `keccak256("")`, so a signature over it would say nothing about the account, the chain, or the request.
+- The `packed_list` must match the network public key and CRS, carry that key's tag, and hold at most 2048 bits. Anything else is rejected with `400`.
 
 When you build the `ProvenCompactCiphertextList`, construct its metadata bytes in this order:
 
