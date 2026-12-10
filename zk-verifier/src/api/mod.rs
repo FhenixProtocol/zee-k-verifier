@@ -18,7 +18,8 @@ use metrics_exporter_prometheus::{
 };
 use rust_common::log::{debug, error, trace, warn};
 use serde::{Deserialize, Serialize};
-use tfhe::{set_server_key, ProvenCompactCiphertextList, ServerKey};
+use sha3::{Digest, Keccak256};
+use tfhe::{set_server_key, ServerKey};
 use tokio::sync::Semaphore;
 
 #[cfg(feature = "external-storage")]
@@ -68,6 +69,9 @@ const BATCH_SIZE_METRIC: &str = "zk_verify_batch_size_ciphertexts";
 /// as a summary, which reports quantiles and cannot answer "what share exceeds
 /// 4" at all.
 const BATCH_SIZE_BUCKETS: &[f64] = &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 12.0, 16.0, 32.0, 64.0];
+
+/// Longest verification error text returned to the client and logged.
+const MAX_ERROR_CHARS: usize = 256;
 
 // Constants for hash adjustment (matching fhe-engine)
 const TRIVIAL_ENCRYPT_AND_TYPE_BYTE: usize = 30;
@@ -707,7 +711,13 @@ async fn verify_and_sign_batch(
     {
         Ok(result) => result,
         Err((status, message)) => {
-            error!("Batch verification failed: {}", message);
+            let message: String = message.chars().take(MAX_ERROR_CHARS).collect();
+            error!(
+                "Batch verification failed: {:?} (packed list: {} bytes, keccak256 0x{})",
+                message,
+                packed_list_bytes.len(),
+                hex_crate::encode(Keccak256::digest(&packed_list_bytes))
+            );
             return (status, Json(BatchVerifyResponse::Error { message })).into_response();
         }
     };
@@ -764,10 +774,9 @@ fn verify_and_sign_batch_impl(
     chain_id: u32,
     contract_address: String,
 ) -> Result<VerifiedBatch, String> {
-    let packed_list: ProvenCompactCiphertextList = {
+    let packed_list = {
         let _t = crate::telemetry::StepTimer::start("deserialize");
-        rust_common::safe_serde::deserialize(packed_list_bytes.as_slice())
-            .map_err(|e| format!("failed to deserialize packed list: {e}"))?
+        state.zk_verifier.read_list(&packed_list_bytes)?
     };
 
     let result = state

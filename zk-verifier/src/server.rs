@@ -323,6 +323,50 @@ mod tests {
         Ok(())
     }
 
+    /// A verification error is clipped before it is returned.
+    #[test_log::test(tokio::test)]
+    async fn test_verify_batch_clips_a_long_error() -> Result<(), Box<dyn std::error::Error>> {
+        let (crs, server_key, public_key) = setup_tfhers();
+        let signer = Signer::from_bytes(&[1u8; 32]).unwrap();
+        let verifier = Verifier::new(crs.clone(), public_key.clone(), signer);
+        let state = test_state(verifier, server_key, "".to_string(), 1, 8);
+
+        // A list whose serialization header names a long type.
+        let list = tfhe::ProvenCompactCiphertextList::builder(&public_key)
+            .build_with_proof_packed(&crs, b"", tfhe::zk::ZkComputeLoad::Verify)?;
+        let bytes = rust_common::safe_serde::serialize(&list).unwrap();
+        let name = b"high_level_api::ProvenCompactCiphertextList";
+        let at = bytes.windows(name.len()).position(|window| window == name).unwrap();
+        let long_name = vec![b'a'; 100_000];
+        let mut renamed = bytes[..at - 8].to_vec();
+        renamed.extend((long_name.len() as u64).to_le_bytes());
+        renamed.extend(&long_name);
+        renamed.extend(&bytes[at + name.len()..]);
+
+        let request_payload = format!(
+            r#"{{"packed_list": "{}", "account_addr": "0x12345678abcdef", "security_zone": 1, "chain_id": 11155111, "contract_address": "0x00000000000000000000000000000000000000aa"}}"#,
+            hex::encode(renamed)
+        );
+
+        let app = api::create_router().with_state(state.clone());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/verifyBatch")
+            .header("Content-Type", "application/json")
+            .body(Body::from(request_payload))?;
+        let response: Response = ServiceExt::oneshot(app, request).await?;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let body: Value = serde_json::from_slice(&body_bytes)?;
+        let message = body["data"]["message"].as_str().unwrap();
+        assert!(message.starts_with("failed to deserialize packed list:"), "{message}");
+        assert_eq!(message.chars().count(), 256);
+
+        Ok(())
+    }
+
     /// A proven list carrying zero ciphertexts must be rejected, not signed: the
     /// batch digest of an empty list is the constant keccak256(""), so a
     /// signature over it says nothing about this account, chain, or request.

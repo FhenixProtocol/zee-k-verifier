@@ -54,7 +54,7 @@ tfhe = { version = "=1.5.1", features = ["zk-pok", "integer"] }
 sha3 = "0.10.8"
 k256 = { version = "=0.13.4", features = ["ecdsa"] }
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.149"
+serde_json = "=1.0.157"
 tokio = { version = "=1.53.3", features = ["full"] }
 axum = "=0.8.9"
 hex = "=0.4.3"
