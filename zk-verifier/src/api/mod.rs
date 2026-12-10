@@ -70,9 +70,6 @@ const BATCH_SIZE_METRIC: &str = "zk_verify_batch_size_ciphertexts";
 /// 4" at all.
 const BATCH_SIZE_BUCKETS: &[f64] = &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 12.0, 16.0, 32.0, 64.0];
 
-/// Longest verification error text returned to the client and logged.
-const MAX_ERROR_CHARS: usize = 256;
-
 // Constants for hash adjustment (matching fhe-engine)
 const TRIVIAL_ENCRYPT_AND_TYPE_BYTE: usize = 30;
 const SECURITY_ZONE_BYTE: usize = 31;
@@ -711,7 +708,6 @@ async fn verify_and_sign_batch(
     {
         Ok(result) => result,
         Err((status, message)) => {
-            let message: String = message.chars().take(MAX_ERROR_CHARS).collect();
             error!(
                 "Batch verification failed: {:?} (packed list: {} bytes, keccak256 0x{})",
                 message,

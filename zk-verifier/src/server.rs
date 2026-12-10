@@ -323,7 +323,7 @@ mod tests {
         Ok(())
     }
 
-    /// A verification error is clipped before it is returned.
+    /// A deserialization error is clipped before it is returned.
     #[test_log::test(tokio::test)]
     async fn test_verify_batch_clips_a_long_error() -> Result<(), Box<dyn std::error::Error>> {
         let (crs, server_key, public_key) = setup_tfhers();
@@ -361,8 +361,9 @@ mod tests {
         let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
         let body: Value = serde_json::from_slice(&body_bytes)?;
         let message = body["data"]["message"].as_str().unwrap();
-        assert!(message.starts_with("failed to deserialize packed list:"), "{message}");
-        assert_eq!(message.chars().count(), 256);
+        let prefix = "failed to deserialize packed list: safe_deserialize failed: ";
+        assert!(message.starts_with(prefix), "{message}");
+        assert_eq!(message.chars().count(), prefix.len() + 256);
 
         Ok(())
     }

@@ -19,6 +19,9 @@ use crate::verifier::error::{Result, VerifierError};
 /// and carries the list as hex.
 const MAX_LIST_BYTES: u64 = 1 << 20;
 
+/// Longest tfhe deserialization error passed on to the client and the log.
+const MAX_ERROR_CHARS: usize = 256;
+
 /// Most bits one batch holds, counted by [`value_bits`]. The SDK refuses to
 /// send a larger batch.
 const MAX_BATCH_BITS: u32 = 2048;
@@ -78,7 +81,8 @@ impl Verifier {
         let mut rest = bytes;
         let list: ProvenCompactCiphertextList =
             safe_deserialize_conformant(&mut rest, MAX_LIST_BYTES, &params).map_err(|e| {
-                format!("failed to deserialize packed list: safe_deserialize failed: {e}")
+                let reason: String = e.to_string().chars().take(MAX_ERROR_CHARS).collect();
+                format!("failed to deserialize packed list: safe_deserialize failed: {reason}")
             })?;
 
         // The verifier stores the bytes as it received them.
