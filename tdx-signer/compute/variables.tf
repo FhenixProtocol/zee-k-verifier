@@ -198,6 +198,39 @@ variable "armor_rules_file" {
   description = "Path to a JSON file containing Cloud Armor rules to add to the security policy. When empty, only the default allow-all rule applies. See armor_rules.json.example for the expected schema."
 }
 
+variable "armor_rules" {
+  type = list(object({
+    priority      = number
+    action        = string
+    description   = optional(string, "")
+    src_ip_ranges = optional(list(string))
+    expression    = optional(string)
+  }))
+  default     = []
+  description = "Cloud Armor rules set inline, added next to those from armor_rules_file. Each rule matches on exactly one of src_ip_ranges or expression (a CEL expression, e.g. \"request.method != 'GET'\")."
+
+  validation {
+    condition     = alltrue([for r in var.armor_rules : (r.src_ip_ranges == null) != (r.expression == null)])
+    error_message = "Each armor_rules entry must set exactly one of src_ip_ranges or expression."
+  }
+
+  validation {
+    condition     = alltrue([for r in var.armor_rules : r.src_ip_ranges == null || length(coalesce(r.src_ip_ranges, [])) > 0])
+    error_message = "An armor_rules entry with src_ip_ranges must list at least one range."
+  }
+
+  # A rule at 2000000000 or above would overwrite the rate-limit or default rule.
+  validation {
+    condition     = alltrue([for r in var.armor_rules : r.priority >= 0 && r.priority < 2000000000])
+    error_message = "armor_rules priorities must be between 0 and 1999999999."
+  }
+
+  validation {
+    condition     = length(distinct([for r in var.armor_rules : r.priority])) == length(var.armor_rules)
+    error_message = "armor_rules priorities must be distinct."
+  }
+}
+
 variable "armor_adaptive_protection" {
   type        = bool
   default     = true
@@ -284,6 +317,47 @@ variable "psc_dns_zone" {
   type        = string
   default     = "ct-server.internal."
   description = "DNS zone name (must end with '.') for the private zone created in the Confidential Space VPC. Only used when enable_psc_dns = true."
+}
+
+# --- ct-conformance-proxy ----------------------------------------------------
+variable "enable_proxy_path" {
+  type        = bool
+  default     = false
+  description = "When true, Terraform publishes the verifier to the GKE cluster over PSC: a regional internal Application LB on the MIG (port 3001), a PSC NAT subnet and a service attachment. The cluster creates its own endpoint to the attachment (output proxy_service_attachment)."
+}
+
+variable "proxy_only_subnet_cidr" {
+  type        = string
+  default     = "10.0.4.0/26"
+  description = "CIDR of the proxy-only subnet the internal LB needs in var.region. The VM sees requests from this range, so it is added to the :3001 firewall rule. Must not overlap other subnets of the VM VPC."
+}
+
+variable "proxy_psc_nat_cidr" {
+  type        = string
+  default     = "10.0.3.0/29"
+  description = "CIDR of the PSC NAT subnet of the service attachment, in var.region. Must not overlap other subnets of the VM VPC."
+}
+
+variable "proxy_negs" {
+  type        = list(string)
+  default     = []
+  description = "Self-links of the ct-conformance-proxy NEGs GKE creates, one per node zone. When set, Terraform adds a backend service on them with the same Cloud Armor policy as the VM backend. Get them with: gcloud compute network-endpoint-groups list --filter='name=<namespace>-ct-conformance-proxy' --format='value(selfLink)'"
+
+  validation {
+    condition     = alltrue([for n in var.proxy_negs : can(regex("projects/[^/]+/zones/[^/]+/networkEndpointGroups/[^/]+$", n))])
+    error_message = "proxy_negs entries must be zonal NEG self-links (.../projects/P/zones/Z/networkEndpointGroups/NAME)."
+  }
+}
+
+variable "lb_default_backend" {
+  type        = string
+  default     = "vm"
+  description = "Backend the public LB sends every request to: \"vm\" (the MIG) or \"proxy\" (the proxy_negs backend). \"proxy\" requires proxy_negs."
+
+  validation {
+    condition     = contains(["vm", "proxy"], var.lb_default_backend)
+    error_message = "lb_default_backend must be \"vm\" or \"proxy\"."
+  }
 }
 
 # NOTE: the GitHub Actions WIF (github_repository / github_workflow_ref) moved to

@@ -257,10 +257,12 @@ locals {
 }
 
 # --- Firewall -----------------------------------------------------------
+# With enable_proxy_path the internal load balancer reaches the VM from its
+# proxy-only subnet, never from a pod IP.
 resource "google_compute_firewall" "allow_signer_from_gke" {
   name          = "allow-zee-k-verifier-from-gke"
   network       = local.network
-  source_ranges = [var.gke_pod_cidr]
+  source_ranges = concat([var.gke_pod_cidr], google_compute_subnetwork.proxy_only[*].ip_cidr_range)
   target_tags   = ["zee-k-verifier"]
   allow {
     protocol = "tcp"
@@ -381,6 +383,125 @@ resource "google_dns_record_set" "psc" {
   ttl          = 300
   managed_zone = google_dns_managed_zone.psc[0].name
   rrdatas      = [google_compute_address.psc_endpoint[0].address]
+}
+
+# --- Private path (GKE ct-conformance-proxy → VM:3001) ---------------------
+# Producer side only: a regional internal Application LB in front of the MIG,
+# published through a PSC service attachment. The cluster creates its own
+# endpoint to it, so this module never touches the GKE VPC. The VPCs cannot
+# peer: the VM subnets overlap the GKE node range.
+#
+# An Application LB rather than a passthrough one: its Google proxy reaches the
+# VM IP on :3001, the hop the external LB already uses, and its UTILIZATION
+# backend can share the MIG with the external backend. GCP refuses to mix
+# UTILIZATION with any other balancing mode on one instance group.
+
+resource "google_compute_subnetwork" "proxy_only" {
+  count         = var.enable_proxy_path ? 1 : 0
+  name          = "zee-k-verifier-proxy-only"
+  region        = var.region
+  network       = local.network
+  purpose       = "REGIONAL_MANAGED_PROXY"
+  role          = "ACTIVE"
+  ip_cidr_range = var.proxy_only_subnet_cidr
+  depends_on    = [google_project_service.apis]
+}
+
+resource "google_compute_region_health_check" "internal" {
+  count               = var.enable_proxy_path ? 1 : 0
+  name                = "zee-k-verifier-internal-health"
+  region              = var.region
+  check_interval_sec  = 10
+  timeout_sec         = 5
+  healthy_threshold   = 2
+  unhealthy_threshold = 3
+
+  http_health_check {
+    port         = 3001
+    request_path = "/signerAddress"
+  }
+}
+
+resource "google_compute_region_backend_service" "internal" {
+  count                 = var.enable_proxy_path ? 1 : 0
+  name                  = "zee-k-verifier-internal"
+  region                = var.region
+  protocol              = "HTTP"
+  port_name             = "http"
+  load_balancing_scheme = "INTERNAL_MANAGED"
+  timeout_sec           = 300
+
+  backend {
+    group           = google_compute_instance_group_manager.zee_k_verifier.instance_group
+    balancing_mode  = "UTILIZATION"
+    capacity_scaler = 1.0
+  }
+
+  health_checks = [google_compute_region_health_check.internal[0].id]
+
+  log_config {
+    enable      = true
+    sample_rate = 1.0
+  }
+}
+
+resource "google_compute_region_url_map" "internal" {
+  count           = var.enable_proxy_path ? 1 : 0
+  name            = "zee-k-verifier-internal"
+  region          = var.region
+  default_service = google_compute_region_backend_service.internal[0].id
+}
+
+resource "google_compute_region_target_http_proxy" "internal" {
+  count   = var.enable_proxy_path ? 1 : 0
+  name    = "zee-k-verifier-internal"
+  region  = var.region
+  url_map = google_compute_region_url_map.internal[0].id
+}
+
+resource "google_compute_forwarding_rule" "internal" {
+  count                 = var.enable_proxy_path ? 1 : 0
+  name                  = "zee-k-verifier-internal"
+  region                = var.region
+  load_balancing_scheme = "INTERNAL_MANAGED"
+  network               = local.network
+  subnetwork            = local.subnetwork
+  ip_protocol           = "TCP"
+  port_range            = "3001"
+  target                = google_compute_region_target_http_proxy.internal[0].id
+  # The cluster can sit in another region. Its PSC endpoint then needs global
+  # access, which only works if this is on before the attachment is created.
+  allow_global_access = true
+  # An internal Application LB cannot be created before its region has an
+  # active proxy-only subnet.
+  depends_on = [google_compute_subnetwork.proxy_only]
+}
+
+resource "google_compute_subnetwork" "proxy_psc_nat" {
+  count         = var.enable_proxy_path ? 1 : 0
+  name          = "zee-k-verifier-proxy-psc-nat"
+  region        = var.region
+  network       = local.network
+  purpose       = "PRIVATE_SERVICE_CONNECT"
+  ip_cidr_range = var.proxy_psc_nat_cidr
+  depends_on    = [google_project_service.apis]
+}
+
+# ACCEPT_MANUAL with this project alone and one connection: the only consumer is
+# the cluster's single endpoint, which lives in this project.
+resource "google_compute_service_attachment" "proxy" {
+  count                 = var.enable_proxy_path ? 1 : 0
+  name                  = "zee-k-verifier-proxy"
+  region                = var.region
+  connection_preference = "ACCEPT_MANUAL"
+  enable_proxy_protocol = false
+  nat_subnets           = [google_compute_subnetwork.proxy_psc_nat[0].id]
+  target_service        = google_compute_forwarding_rule.internal[0].id
+
+  consumer_accept_lists {
+    project_id_or_num = var.compute_project_id
+    connection_limit  = 1
+  }
 }
 
 # --- Instance template --------------------------------------------------
@@ -582,12 +703,23 @@ locals {
     ? "//certificatemanager.googleapis.com/projects/${var.compute_project_id}/locations/global/certificateMaps/${var.ssl_certificate_map}"
     : (var.wildcard_domain != "" ? "//certificatemanager.googleapis.com/${google_certificate_manager_certificate_map.lb[0].id}" : null)
   )
-  # Cloud Armor: decode rules from the JSON file, or use an empty list (allow-all default only).
-  armor_rules = var.armor_rules_file != "" ? jsondecode(file(var.armor_rules_file)) : []
+  # Cloud Armor: rules from the JSON file, then the inline ones from var.armor_rules.
+  # File rules match source IPs only; they take the inline shape so one block renders both.
+  armor_rules = concat(
+    [for r in(var.armor_rules_file != "" ? jsondecode(file(var.armor_rules_file)) : []) : {
+      priority      = r.priority
+      action        = r.action
+      description   = lookup(r, "description", "")
+      src_ip_ranges = r.src_ip_ranges
+      expression    = null
+    }],
+    var.armor_rules,
+  )
 }
 
 # Cloud Armor security policy. It applies three layers, in priority order:
-#   1. Custom rules from var.armor_rules_file (IP allow and deny lists).
+#   1. Custom rules from var.armor_rules_file (IP allow and deny lists) and
+#      var.armor_rules (IP lists or CEL expressions).
 #   2. A per-client rate limit that bans abusive source IPs.
 #   3. The default rule, which allows the remaining traffic.
 # Adaptive Protection watches the backend and reports layer 7 DDoS attacks.
@@ -619,12 +751,31 @@ resource "google_compute_security_policy" "zee_k_verifier" {
     content {
       action      = rule.value.action
       priority    = rule.value.priority
-      description = lookup(rule.value, "description", "")
+      description = rule.value.description
+      # Optional and computed: unset, a rule that is not yet in state plans it as
+      # unknown, and the rule set no longer matches the live one.
+      preview = false
       match {
-        versioned_expr = "SRC_IPS_V1"
-        config {
-          src_ip_ranges = rule.value.src_ip_ranges
+        versioned_expr = rule.value.expression == null ? "SRC_IPS_V1" : null
+        dynamic "config" {
+          for_each = rule.value.expression == null ? [rule.value.src_ip_ranges] : []
+          content {
+            src_ip_ranges = config.value
+          }
         }
+        dynamic "expr" {
+          for_each = rule.value.expression == null ? [] : [rule.value.expression]
+          content {
+            expression = expr.value
+          }
+        }
+      }
+      # GCP returns this empty block on an expression rule made in the
+      # console. Rules form a set, so leaving it out plans a remove and
+      # re-add of the same rule.
+      dynamic "preconfigured_waf_config" {
+        for_each = rule.value.expression == null ? [] : [1]
+        content {}
       }
     }
   }
@@ -719,9 +870,67 @@ resource "google_compute_backend_service" "zee_k_verifier" {
   }
 }
 
+# --- Public backend: ct-conformance-proxy pods ----------------------------
+# The proxy's GKE NEGs behind the same LB, IP, certificate and Cloud Armor
+# policy. /signerAddress is forwarded to the verifier, so the LB keeps checking
+# the verifier end to end, as it does on the VM backend.
+resource "google_compute_health_check" "proxy" {
+  count               = length(var.proxy_negs) > 0 ? 1 : 0
+  name                = "ct-conformance-proxy-health"
+  check_interval_sec  = 10
+  timeout_sec         = 5
+  healthy_threshold   = 2
+  unhealthy_threshold = 3
+
+  # The NEG endpoints carry the proxy's port (9453), so the check follows it.
+  http_health_check {
+    port_specification = "USE_SERVING_PORT"
+    request_path       = "/signerAddress"
+  }
+}
+
+resource "google_compute_backend_service" "proxy" {
+  count                 = length(var.proxy_negs) > 0 ? 1 : 0
+  name                  = "ct-conformance-proxy-backend"
+  protocol              = "HTTP"
+  load_balancing_scheme = "EXTERNAL"
+  timeout_sec           = 300
+
+  # NEG backends accept RATE, not UTILIZATION. On this LB the rate spreads load
+  # across pods; it does not reject requests above it.
+  dynamic "backend" {
+    for_each = var.proxy_negs
+    content {
+      group                 = backend.value
+      balancing_mode        = "RATE"
+      max_rate_per_endpoint = 100
+      capacity_scaler       = 1.0
+    }
+  }
+
+  health_checks = [google_compute_health_check.proxy[0].id]
+  # The same policy as the VM backend: the proxy is never public without it.
+  security_policy = google_compute_security_policy.zee_k_verifier.id
+
+  log_config {
+    enable      = true
+    sample_rate = 1.0
+  }
+}
+
 resource "google_compute_url_map" "zee_k_verifier" {
-  name            = "zee-k-verifier-lb"
-  default_service = google_compute_backend_service.zee_k_verifier.id
+  name = "zee-k-verifier-lb"
+  default_service = (var.lb_default_backend == "proxy"
+    ? one(google_compute_backend_service.proxy[*].id)
+    : google_compute_backend_service.zee_k_verifier.id
+  )
+
+  lifecycle {
+    precondition {
+      condition     = var.lb_default_backend == "vm" || length(var.proxy_negs) > 0
+      error_message = "lb_default_backend = \"proxy\" needs proxy_negs: the proxy backend has no NEGs to serve from."
+    }
+  }
 }
 
 resource "google_compute_target_https_proxy" "zee_k_verifier" {
@@ -779,6 +988,11 @@ output "dns_auth_cname_value" {
 output "psc_endpoint_ip" {
   description = "Internal IP of the PSC consumer endpoint. null when enable_psc = false."
   value       = var.enable_psc ? google_compute_address.psc_endpoint[0].address : null
+}
+
+output "proxy_service_attachment" {
+  description = "URI of the service attachment the cluster's PSC endpoint targets to reach the verifier on :3001. null when enable_proxy_path = false."
+  value       = var.enable_proxy_path ? google_compute_service_attachment.proxy[0].self_link : null
 }
 
 output "network_self_link" {
