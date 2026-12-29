@@ -13,6 +13,15 @@ use crate::storage::{storage_manager::StorageManager, StorageFactory};
 use crate::verifier::Verifier;
 use crate::KeyMaterial;
 
+fn public_router(state: Arc<AppState>) -> axum::Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([http::Method::POST])
+        .allow_headers([http::header::CONTENT_TYPE])
+        .max_age(Duration::from_secs(3600));
+    api::create_router().with_state(state).layer(cors)
+}
+
 /// Run the verifier with key material supplied by the caller.
 ///
 /// Local-dev callers assemble [`KeyMaterial`] via
@@ -90,15 +99,7 @@ pub async fn run_server(
     #[cfg(not(feature = "external-storage"))]
     let health_storage: Option<Arc<dyn crate::storage::StorageProvider>> = None;
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods([http::Method::POST])
-        .allow_headers([http::header::CONTENT_TYPE])
-        .max_age(Duration::from_secs(3600));
-    let app = api::create_router()
-        .with_state(state)
-        .layer(cors)
-        .layer(middleware::from_fn(track_http_metrics));
+    let app = public_router(state).layer(middleware::from_fn(track_http_metrics));
 
     let api_addr = format!("{}:{}", config.server.bind_address, config.server.bind_port);
     info!("Starting HTTP API server on {}...", api_addr);
@@ -657,6 +658,16 @@ mod tests {
         }
 
         async fn post_verify_batch(body: String) -> Response {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/verifyBatch")
+                .header("Content-Type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            send(request).await
+        }
+
+        async fn send(request: Request<Body>) -> Response {
             #[cfg(feature = "store-cts")]
             let (endpoint, _shutdown_on_drop) = setup_mock_cts_server().await;
             #[cfg(not(feature = "store-cts"))]
@@ -666,14 +677,7 @@ mod tests {
             let signer = Signer::from_bytes(&SIGNER_KEY).unwrap();
             let verifier = Verifier::new(keys.crs.clone(), keys.public_key.clone(), signer);
             let state = test_state(verifier, keys.server_key.clone(), endpoint, 1, 8);
-
-            let request = Request::builder()
-                .method("POST")
-                .uri("/verifyBatch")
-                .header("Content-Type", "application/json")
-                .body(Body::from(body))
-                .unwrap();
-            ServiceExt::oneshot(api::create_router().with_state(state), request).await.unwrap()
+            ServiceExt::oneshot(public_router(state), request).await.unwrap()
         }
 
         async fn sdk_success_body() -> Value {
@@ -776,6 +780,22 @@ mod tests {
             body.as_object_mut().unwrap().remove("contract_address");
             let response = post_verify_batch(body.to_string()).await;
             assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        #[tokio::test]
+        async fn browser_preflight_allows_a_json_post_from_any_origin() {
+            let request = Request::builder()
+                .method("OPTIONS")
+                .uri("/verifyBatch")
+                .header("Origin", "https://dapp.example")
+                .header("Access-Control-Request-Method", "POST")
+                .header("Access-Control-Request-Headers", "content-type")
+                .body(Body::empty())
+                .unwrap();
+            let response = send(request).await;
+            let allowed = ["origin", "methods", "headers"]
+                .map(|name| response.headers()[format!("access-control-allow-{name}")].clone());
+            assert_eq!(allowed, ["*", "POST", "content-type"]);
         }
 
         #[tokio::test]
