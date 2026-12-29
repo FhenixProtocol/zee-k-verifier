@@ -585,11 +585,16 @@ mod tests {
     mod sdk_contract {
         use std::sync::OnceLock;
 
+        use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
         use serde_json::json;
-        use tfhe::FheTypes;
+        use sha3::{Digest, Keccak256};
 
         use super::*;
 
+        const SIGNER_KEY: [u8; 32] = [1u8; 32];
+        /// `utype` values the SDK and the contracts use for `euint8` and `euint64`.
+        const EUINT8_UTYPE: u8 = 2;
+        const EUINT64_UTYPE: u8 = 5;
         const ACCOUNT_ADDR: &str = "0x5B38Da6a701c568545dCfcB03FcB875f56beddC4";
         const CONTRACT_ADDR: &str = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
         const OTHER_CONTRACT_ADDR: &str = "0x00000000000000000000000000000000000000aa";
@@ -658,7 +663,7 @@ mod tests {
             let endpoint = String::new();
 
             let keys = keys();
-            let signer = Signer::from_bytes(&[1u8; 32]).unwrap();
+            let signer = Signer::from_bytes(&SIGNER_KEY).unwrap();
             let verifier = Verifier::new(keys.crs.clone(), keys.public_key.clone(), signer);
             let state = test_state(verifier, keys.server_key.clone(), endpoint, 1, 8);
 
@@ -712,7 +717,7 @@ mod tests {
                 .iter()
                 .map(|ct| &ct["ct_type"])
                 .collect();
-            assert_eq!(ct_types, [&json!(FheTypes::Uint8 as u8), &json!(FheTypes::Uint64 as u8)]);
+            assert_eq!(ct_types, [&json!(EUINT8_UTYPE), &json!(EUINT64_UTYPE)]);
         }
 
         /// The SDK appends `recid + 27` as one hex byte, so this must be r || s alone.
@@ -720,6 +725,33 @@ mod tests {
         async fn success_signature_is_0x_prefixed_64_byte_hex() {
             let body = sdk_success_body().await;
             assert!(is_0x_hex_of_len(&body["data"]["signature"], SIGNATURE_BYTES));
+        }
+
+        /// The digest is spelled out here, not taken from `SignCtExt`, because
+        /// `TaskManager` rebuilds the same bytes on chain:
+        /// `keccak256(h_0 || h_1)`, where each `h_i` is
+        /// `keccak256(ct_hash || ct_type || sz || account || chain_id (32, BE) || contract)`.
+        #[tokio::test]
+        async fn success_signature_covers_the_returned_ciphertexts() {
+            let data = sdk_success_body().await["data"].take();
+            let unhex = |value: &Value| hex::decode(&value.as_str().unwrap()[2..]).unwrap();
+            let mut batch = Keccak256::new();
+            for ct in data["ciphertexts"].as_array().unwrap() {
+                let mut message = unhex(&ct["ct_hash"]);
+                message.push(ct["ct_type"].as_u64().unwrap() as u8);
+                message.extend(sdk_zk_pok_metadata());
+                batch.update(Keccak256::digest(&message));
+            }
+
+            let recovered = VerifyingKey::recover_from_prehash(
+                &batch.finalize(),
+                &Signature::from_slice(&unhex(&data["signature"])).unwrap(),
+                RecoveryId::from_byte(data["recid"].as_u64().unwrap() as u8).unwrap(),
+            )
+            .unwrap();
+
+            let signing_key = SigningKey::from_slice(&SIGNER_KEY).unwrap();
+            assert_eq!(&recovered, signing_key.verifying_key());
         }
 
         /// `recid + 27` must land on an EVM `v` of 27 or 28.
