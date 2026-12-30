@@ -10,7 +10,7 @@ on:
     paths:
       - "**/Cargo.lock"
       - "**/*Dockerfile*"
-      - .github/workflows/vuln-scan.yml
+      - .github/workflows/**
 
 permissions:
   contents: read
@@ -28,4 +28,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: FhenixProtocol/actions/.github/actions/vuln-scan@81abcafba7bc47a6bcba956f6874215626771797
+      - name: Find the newest published image
+        id: image
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          REGISTRY: ${{ vars.IMAGE_REGISTRY }} # public to pull
+        run: |
+          tag=$(curl -sSf --retry 3 "https://${REGISTRY%%/*}/v2/${REGISTRY#*/}/tags/list" |
+            jq -er '[.manifest[] | select(.tag | length > 0)] | max_by(.timeUploadedMs | tonumber) | .tag[0]')
+          echo "ref=$REGISTRY:$tag" >>"$GITHUB_OUTPUT"
+      - uses: FhenixProtocol/actions/.github/actions/vuln-scan@ef44410380f4c4ffec4441b748bed8e173234888
+        with:
+          images: |
+            ${{ steps.image.outputs.ref }}
+            ghcr.io/fhenixprotocol/zee-k-verifier-core:latest
