@@ -37,7 +37,8 @@ jobs:
           REGISTRY: ${{ vars.IMAGE_REGISTRY }} # public to pull
         run: |
           tag=$(curl -sSf --retry 3 "https://${REGISTRY%%/*}/v2/${REGISTRY#*/}/tags/list" |
-            jq -er '[.manifest[] | select(.tag | length > 0)] | max_by(.timeUploadedMs | tonumber) | .tag[0]')
+            jq -er '[.manifest[] | select(.tag | length > 0)] | max_by(.timeUploadedMs | tonumber) | .tag[0]') ||
+            tag=lookup-failed # no such tag, so the action scans the rest and reports this image as failed
           echo "ref=$REGISTRY:$tag" >>"$GITHUB_OUTPUT"
       - uses: FhenixProtocol/actions/.github/actions/vuln-scan@71507ac3c0fc4b8883cdfd4767055122159c0f87
         with:
